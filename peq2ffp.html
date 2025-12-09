@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PEQdB to FabFilter Pro-Q Converter</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: #121212;
+            color: #e0e0e0;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+        }
+        .container {
+            background: #1e1e1e;
+            padding: 2rem;
+            border-radius: 12px;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.4);
+            width: 100%;
+            max-width: 500px;
+            text-align: center;
+            border: 1px solid #333;
+        }
+        h1 {
+            margin-bottom: 0.5rem;
+            color: #ffffff;
+        }
+        p {
+            color: #a0a0a0;
+            margin-bottom: 2rem;
+        }
+        .drop-zone {
+            border: 2px dashed #444;
+            border-radius: 8px;
+            padding: 3rem 1rem;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            background: #252525;
+            color: #b0b0b0;
+        }
+        .drop-zone:hover, .drop-zone.dragover {
+            border-color: #0a84ff;
+            background: #2a2a2a;
+            color: #ffffff;
+        }
+        .drop-zone p {
+            margin: 0;
+            pointer-events: none;
+            color: inherit;
+        }
+        #fileInput {
+            display: none;
+        }
+        .status {
+            margin-top: 1.5rem;
+            font-size: 0.9rem;
+            min-height: 1.2em;
+        }
+        .status.success { color: #4cd964; }
+        .status.error { color: #ff453a; }
+        
+        button {
+            margin-top: 1rem;
+            background-color: #0a84ff;
+            color: white;
+            border: none;
+            padding: 0.8rem 1.5rem;
+            border-radius: 6px;
+            font-size: 1rem;
+            cursor: pointer;
+            transition: background 0.2s;
+            display: none;
+        }
+        button:hover {
+            background-color: #0070e0;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>PEQdB to Pro-Q</h1>
+        <p>Convert PEQdB text files to FabFilter Pro-Q presets (.ffp)</p>
+        
+        <div class="drop-zone" id="dropZone">
+            <p>Drag & drop your .txt file here<br>or click to browse</p>
+            <input type="file" id="fileInput" accept=".txt">
+        </div>
+        
+        <div id="status" class="status"></div>
+        <button id="downloadBtn">Download .ffp</button>
+    </div>
+
+    <script>
+        // Constants from Python script
+        const HEADER_SIZE = 20;
+        const BAND_STRIDE_FLOATS = 13;
+        const BAND_SIZE_BYTES = BAND_STRIDE_FLOATS * 4;
+        const TEMPLATE_HEADER_HEX = "4651337004000000660100000000803f0000803f";
+        const TEMPLATE_FOOTER_HEX = "0000803fa0aaaabd00000000000000000000000000000000000000000000803f0000803f000080bf00000000000000000000803f00000040000000000000803f0000803f000040400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+        const NUM_BANDS_IN_TEMPLATE = 24;
+
+        // Utility: Hex string to Uint8Array
+        function hexToBytes(hex) {
+            const bytes = new Uint8Array(hex.length / 2);
+            for (let i = 0; i < bytes.length; i++) {
+                bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+            }
+            return bytes;
+        }
+
+        // Utility: Concatenate Uint8Arrays
+        function concatArrays(...arrays) {
+            const totalLength = arrays.reduce((acc, val) => acc + val.length, 0);
+            const result = new Uint8Array(totalLength);
+            let offset = 0;
+            for (const arr of arrays) {
+                result.set(arr, offset);
+                offset += arr.length;
+            }
+            return result;
+        }
+
+        function mapQtoFFP(qVal) {
+            if (qVal <= 0) return 0.5;
+            return 0.5 + 0.312 * Math.log10(qVal);
+        }
+
+        function createBandData(filterData, isLastActive) {
+            const buffer = new ArrayBuffer(BAND_SIZE_BYTES);
+            const view = new DataView(buffer);
+            
+            const freqLog2 = Math.log2(filterData.freq);
+            const qMapped = mapQtoFFP(filterData.q);
+            
+            // Writing floats (Little Endian)
+            // 0: Freq (Log2)
+            view.setFloat32(0, freqLog2, true);
+            // 1: Gain (dB)
+            view.setFloat32(4, filterData.gain, true);
+            // 2: 0.0
+            view.setFloat32(8, 0.0, true);
+            // 3: 1.0 (Slope/Q-Type?)
+            view.setFloat32(12, 1.0, true);
+            // 4: 1.0 (Stereo?)
+            view.setFloat32(16, 1.0, true);
+            // 5: Q (Mapped)
+            view.setFloat32(20, qMapped, true);
+            // 6: Filter Type
+            view.setFloat32(24, filterData.type, true);
+            // 7: 1.0 (Slope?)
+            view.setFloat32(28, 1.0, true);
+            // 8: 2.0 (Stereo Placement)
+            view.setFloat32(32, 2.0, true);
+            // 9: 1.0
+            view.setFloat32(36, 1.0, true);
+            // 10: 0.0
+            view.setFloat32(40, 0.0, true);
+            // 11: "Has Next" Flag (1.0 = Yes, 0.0 = No)
+            const hasNext = isLastActive ? 0.0 : 1.0;
+            view.setFloat32(44, hasNext, true);
+            // 12: Enabled
+            view.setFloat32(48, 1.0, true); // Enabled
+
+            return new Uint8Array(buffer);
+        }
+
+        function createDisabledBand() {
+            const buffer = new ArrayBuffer(BAND_SIZE_BYTES);
+            const view = new DataView(buffer);
+            
+            view.setFloat32(0, 9.96578, true); // 1kHz
+            view.setFloat32(4, 0.0, true);
+            view.setFloat32(8, 0.0, true);
+            view.setFloat32(12, 1.0, true);
+            view.setFloat32(16, 1.0, true);
+            view.setFloat32(20, 0.5, true); // Q=1
+            view.setFloat32(24, 0.0, true);
+            view.setFloat32(28, 1.0, true);
+            view.setFloat32(32, 2.0, true);
+            view.setFloat32(36, 1.0, true);
+            view.setFloat32(40, 0.0, true);
+            view.setFloat32(44, 0.0, true);
+            view.setFloat32(48, 0.0, true); // Disabled
+
+            return new Uint8Array(buffer);
+        }
+
+        function parsePeq(text) {
+            const filters = [];
+            let preampGain = 0.0;
+            
+            const lines = text.split('\n');
+            const preampRegex = /Preamp:\s+([-\d\.]+)\s*(?:dB)?/i;
+            const filterRegex = /Filter\s+\d+:\s+ON\s+([A-Z]+)\s+Fc\s+([\d\.]+)\s*(?:Hz)?\s+Gain\s+([-\d\.]+)\s*(?:dB)?\s+Q\s+([\d\.]+)/i;
+            
+            for (const line of lines) {
+                // Check Preamp
+                const pMatch = line.match(preampRegex);
+                if (pMatch) {
+                    preampGain = parseFloat(pMatch[1]);
+                    continue;
+                }
+                
+                // Check Filter
+                const fMatch = line.match(filterRegex);
+                if (fMatch) {
+                    const typeStr = fMatch[1];
+                    let fType = 0.0; // Bell
+                    if (typeStr === 'LSC') fType = 1.0; // Low Shelf
+                    else if (typeStr === 'HSC') fType = 3.0; // High Shelf
+                    
+                    filters.push({
+                        type: fType,
+                        freq: parseFloat(fMatch[2]),
+                        gain: parseFloat(fMatch[3]),
+                        q: parseFloat(fMatch[4])
+                    });
+                }
+            }
+            return { filters, preampGain };
+        }
+
+        function processFile(file) {
+            const reader = new FileReader();
+            
+            reader.onload = function(e) {
+                try {
+                    const text = e.target.result;
+                    const { filters, preampGain } = parsePeq(text);
+                    
+                    if (filters.length === 0) {
+                        throw new Error("No filters found in file.");
+                    }
+
+                    // --- Construction ---
+                    const headerPart = hexToBytes(TEMPLATE_HEADER_HEX);
+                    let footerPart = hexToBytes(TEMPLATE_FOOTER_HEX);
+                    
+                    // Update Footer Preamp Gain (Float Index 1 => Offset 4)
+                    if (footerPart.length >= 8) {
+                        const mappedGain = preampGain / 36.0;
+                        const footerBuffer = footerPart.buffer.slice(0); // Clone
+                        const footerView = new DataView(footerBuffer);
+                        footerView.setFloat32(4, mappedGain, true);
+                        footerPart = new Uint8Array(footerBuffer);
+                    }
+                    
+                    // Create Bands
+                    const bandArrays = [];
+                    const numActive = filters.length;
+                    
+                    for (let i = 0; i < NUM_BANDS_IN_TEMPLATE; i++) {
+                        if (i < numActive) {
+                            const isLastActive = (i === numActive - 1);
+                            bandArrays.push(createBandData(filters[i], isLastActive));
+                        } else {
+                            bandArrays.push(createDisabledBand());
+                        }
+                    }
+                    
+                    // Combine all
+                    const allBands = concatArrays(...bandArrays);
+                    const finalFile = concatArrays(headerPart, allBands, footerPart);
+                    
+                    // Create Download
+                    const blob = new Blob([finalFile], { type: "application/octet-stream" });
+                    const url = URL.createObjectURL(blob);
+                    
+                    const btn = document.getElementById('downloadBtn');
+                    const status = document.getElementById('status');
+                    
+                    // Set filename
+                    const outName = file.name.replace(/\.txt$/i, '') + ".ffp";
+                    
+                    btn.onclick = () => {
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = outName;
+                        a.click();
+                    };
+                    
+                    btn.style.display = 'inline-block';
+                    btn.textContent = `Download ${outName}`;
+                    status.textContent = `Found ${filters.length} filters. Preamp: ${preampGain}dB`;
+                    status.className = "status success";
+                    
+                } catch (err) {
+                    const status = document.getElementById('status');
+                    status.textContent = "Error: " + err.message;
+                    status.className = "status error";
+                    document.getElementById('downloadBtn').style.display = 'none';
+                }
+            };
+            
+            reader.readAsText(file);
+        }
+
+        // --- UI Events ---
+        const dropZone = document.getElementById('dropZone');
+        const fileInput = document.getElementById('fileInput');
+
+        dropZone.onclick = () => fileInput.click();
+
+        dropZone.ondragover = (e) => {
+            e.preventDefault();
+            dropZone.classList.add('dragover');
+        };
+
+        dropZone.ondragleave = () => dropZone.classList.remove('dragover');
+
+        dropZone.ondrop = (e) => {
+            e.preventDefault();
+            dropZone.classList.remove('dragover');
+            if (e.dataTransfer.files.length) {
+                processFile(e.dataTransfer.files[0]);
+            }
+        };
+
+        fileInput.onchange = (e) => {
+            if (e.target.files.length) {
+                processFile(e.target.files[0]);
+            }
+        };
+
+    </script>
+</body>
+</html>
